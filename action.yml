@@ -1,0 +1,195 @@
+name: 'depintel'
+description: 'Maven dependency intelligence — audit CVEs, score conflicts, trace paths, preview bumps'
+author: 'urunsiyabend'
+
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  command:
+    description: 'Command to run: audit, conflicts, why, list, tree, bump'
+    required: true
+    default: 'audit'
+  pom:
+    description: 'Path to pom.xml or project directory'
+    required: false
+    default: '.'
+  pom-url:
+    description: 'GitHub URL to analyze remotely (alternative to pom)'
+    required: false
+    default: ''
+  severity:
+    description: 'Minimum severity filter (low, medium, high, critical)'
+    required: false
+    default: ''
+  artifact:
+    description: 'Artifact for why/bump commands (e.g. com.google.guava:guava)'
+    required: false
+    default: ''
+  bump-to:
+    description: 'Target version for bump command'
+    required: false
+    default: ''
+  group:
+    description: 'Filter by groupId prefix (conflicts command)'
+    required: false
+    default: ''
+  module:
+    description: 'Focus on a specific module in multi-module projects'
+    required: false
+    default: ''
+  include-test:
+    description: 'Include test-scope dependencies in audit (true/false)'
+    required: false
+    default: 'false'
+  output-format:
+    description: 'Output format: text, json'
+    required: false
+    default: 'text'
+  output-file:
+    description: 'Write output to this file path'
+    required: false
+    default: ''
+  fail-on-findings:
+    description: 'Fail the step when HIGH/CRITICAL findings exist (true/false)'
+    required: false
+    default: 'true'
+  version:
+    description: 'depintel version to install (e.g. v0.1.0, or latest)'
+    required: false
+    default: 'latest'
+
+outputs:
+  exit-code:
+    description: 'Exit code from depintel (0=clean, 2=findings)'
+    value: ${{ steps.run.outputs.exit_code }}
+  output-file:
+    description: 'Path to the output file, if output-file was set'
+    value: ${{ steps.run.outputs.output_file }}
+  finding-count:
+    description: 'Number of findings (extracted from JSON output when available)'
+    value: ${{ steps.run.outputs.finding_count }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install depintel
+      shell: bash
+      run: |
+        VERSION="${{ inputs.version }}"
+        if [ "$VERSION" = "latest" ]; then
+          VERSION=$(curl -s https://api.github.com/repos/urunsiyabend/depintel/releases/latest | jq -r '.tag_name')
+        fi
+        echo "Installing depintel ${VERSION}..."
+        curl --proto '=https' --tlsv1.2 -LsSf \
+          "https://github.com/urunsiyabend/depintel/releases/download/${VERSION}/depintel-installer.sh" | sh
+        echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+
+    - name: Run depintel
+      id: run
+      shell: bash
+      run: |
+        # Build the command
+        CMD="depintel"
+
+        # Source: --pom or --pom-url
+        if [ -n "${{ inputs.pom-url }}" ]; then
+          CMD="$CMD --pom-url '${{ inputs.pom-url }}'"
+        else
+          CMD="$CMD --pom '${{ inputs.pom }}'"
+        fi
+
+        # Module filter
+        if [ -n "${{ inputs.module }}" ]; then
+          CMD="$CMD --module '${{ inputs.module }}'"
+        fi
+
+        # Output format
+        CMD="$CMD --output ${{ inputs.output-format }}"
+
+        # No color in CI
+        CMD="$CMD --no-color"
+
+        # Subcommand
+        CMD="$CMD ${{ inputs.command }}"
+
+        # Command-specific flags
+        case "${{ inputs.command }}" in
+          audit)
+            if [ -n "${{ inputs.severity }}" ]; then
+              CMD="$CMD --severity ${{ inputs.severity }}"
+            fi
+            if [ "${{ inputs.include-test }}" = "true" ]; then
+              CMD="$CMD --include-test"
+            fi
+            ;;
+          conflicts)
+            if [ -n "${{ inputs.severity }}" ]; then
+              CMD="$CMD --severity ${{ inputs.severity }}"
+            fi
+            if [ -n "${{ inputs.group }}" ]; then
+              CMD="$CMD --group '${{ inputs.group }}'"
+            fi
+            ;;
+          why)
+            if [ -z "${{ inputs.artifact }}" ]; then
+              echo "::error::artifact input is required for the 'why' command"
+              exit 1
+            fi
+            CMD="$CMD '${{ inputs.artifact }}'"
+            ;;
+          bump)
+            if [ -z "${{ inputs.artifact }}" ]; then
+              echo "::error::artifact input is required for the 'bump' command"
+              exit 1
+            fi
+            CMD="$CMD '${{ inputs.artifact }}'"
+            if [ -n "${{ inputs.bump-to }}" ]; then
+              CMD="$CMD --to '${{ inputs.bump-to }}'"
+            fi
+            ;;
+        esac
+
+        echo "::group::depintel command"
+        echo "$CMD"
+        echo "::endgroup::"
+
+        # Run and capture exit code
+        set +e
+        if [ -n "${{ inputs.output-file }}" ]; then
+          eval $CMD > "${{ inputs.output-file }}" 2>&1
+          DEPINTEL_EXIT=$?
+          cat "${{ inputs.output-file }}"
+          echo "output_file=${{ inputs.output-file }}" >> "$GITHUB_OUTPUT"
+        else
+          eval $CMD
+          DEPINTEL_EXIT=$?
+        fi
+        set -e
+
+        echo "exit_code=${DEPINTEL_EXIT}" >> "$GITHUB_OUTPUT"
+
+        # Extract finding count from JSON output if possible
+        if [ "${{ inputs.output-format }}" = "json" ] && [ -n "${{ inputs.output-file }}" ]; then
+          COUNT=$(jq 'if type == "array" then length else 0 end' "${{ inputs.output-file }}" 2>/dev/null || echo "0")
+          echo "finding_count=${COUNT}" >> "$GITHUB_OUTPUT"
+        else
+          echo "finding_count=0" >> "$GITHUB_OUTPUT"
+        fi
+
+        # Handle exit codes
+        # 0 = clean, 1 = error (always fail), 2 = findings found
+        if [ $DEPINTEL_EXIT -eq 1 ]; then
+          echo "::error::depintel encountered an error"
+          exit 1
+        fi
+
+        if [ $DEPINTEL_EXIT -eq 2 ]; then
+          if [ "${{ inputs.fail-on-findings }}" = "true" ]; then
+            echo "::error::depintel found HIGH/CRITICAL findings"
+            exit 2
+          else
+            echo "::warning::depintel found HIGH/CRITICAL findings (fail-on-findings is disabled)"
+          fi
+        fi
